@@ -16,45 +16,72 @@ BOT_TOKEN = os.environ["BOT_TOKEN"]
 GROQ_API_KEY = os.environ["GROQ_API_KEY"]
 GROQ_MODEL = os.environ.get("GROQ_MODEL", "openai/gpt-oss-120b")
 POLLINATIONS_KEY = os.environ.get("POLLINATIONS_KEY", "")
-IMAGE_MODEL = os.environ.get("IMAGE_MODEL", "")
+IMAGE_MODEL = os.environ.get("IMAGE_MODEL", "")       # бос болса, әдепкі модель
 VIDEO_MODEL = os.environ.get("VIDEO_MODEL", "seedance")
 
 MAX_HISTORY = 10
-TG_MAX_TEXT = 4000      # Telegram шегі 4096, запас қалдырамыз
-TG_MAX_CAPTION = 1000   # Сурет/видео сипаттамасының шегі
+TG_MAX_TEXT = 4000
+TG_MAX_CAPTION = 1000
+MAX_PROMPT_CHARS = 500
 
-SYSTEM_PROMPT = (
+CHAT_SYSTEM = (
     "Сен QAZ AI атты ақылды көмекшісің. "
     "Пайдаланушы қай тілде жазса, сол тілде жауап бер. "
     "Әдепкі тіл: қазақша. Жауабың қысқа және түсінікті болсын."
 )
 
-# Жадтағы деректер (бот қайта іске қосылса тазаланады)
+TRANSLATE_IMAGE = (
+    "You turn a user's description (any language, including Kazakh) into one short, "
+    "concrete English prompt for a photo generator. Describe the subject, action, setting, "
+    "lighting and mood. Output only the English prompt, no quotes, no explanations."
+)
+
+TRANSLATE_VIDEO = (
+    "You turn a user's description (any language, including Kazakh) into one short, "
+    "concrete English prompt for a video generator. Describe the subject, the motion, "
+    "the setting and the camera. Output only the English prompt, no quotes, no explanations."
+)
+
+IMAGE_SUFFIX = ", realistic photograph, natural lighting, sharp focus, no text, no letters, no watermark"
+VIDEO_SUFFIX = ", smooth natural motion, cinematic, no text, no subtitles, no watermark"
+
+# Жадтағы чат тарихы (бот қайта іске қосылса тазаланады)
 history: dict[int, list[dict]] = {}
 
 
 class GenError(Exception):
-    """Pollinations сұрауы сәтсіз болғанда."""
+    """Pollinations сұрауы сәтсіз болғанда шығады."""
 
 
-# ---------- Groq (мәтін) ----------
-def ask_groq(messages: list[dict]) -> str:
+# ---------- Groq ----------
+def ask_groq(messages: list[dict], system: str, timeout: int = 60) -> str:
     r = requests.post(
         "https://api.groq.com/openai/v1/chat/completions",
         headers={"Authorization": f"Bearer {GROQ_API_KEY}"},
         json={
             "model": GROQ_MODEL,
-            "messages": [{"role": "system", "content": SYSTEM_PROMPT}] + messages,
+            "messages": [{"role": "system", "content": system}] + messages,
         },
-        timeout=60,
+        timeout=timeout,
     )
     if r.status_code != 200:
         logging.error("Groq қатесі %s: %s", r.status_code, r.text[:500])
         raise RuntimeError(f"Groq {r.status_code}")
-    return r.json()["choices"][0]["message"]["content"]
+    return r.json()["choices"][0]["message"]["content"].strip()
 
 
-# ---------- Pollinations (сурет, видео) ----------
+def translate_prompt(text: str, kind: str) -> str:
+    """Қазақша сипаттаманы ағылшын промптына аудару. Сәтсіз болса, түпнұсқаны қайтарады."""
+    system = TRANSLATE_VIDEO if kind == "video" else TRANSLATE_IMAGE
+    try:
+        english = ask_groq([{"role": "user", "content": text}], system, timeout=30)
+        return english[:MAX_PROMPT_CHARS] if english else text
+    except Exception as e:
+        logging.error("Аударма сәтсіз: %s", e)
+        return text
+
+
+# ---------- Pollinations ----------
 def pollinations_get(kind: str, prompt: str, params: dict, timeout: int) -> bytes:
     if not POLLINATIONS_KEY:
         raise GenError("POLLINATIONS_KEY орнатылмаған")
@@ -79,19 +106,19 @@ def pollinations_get(kind: str, prompt: str, params: dict, timeout: int) -> byte
     return r.content
 
 
-def generate_image(prompt: str) -> bytes:
+def generate_image(english_prompt: str) -> bytes:
     return pollinations_get(
         "image",
-        prompt,
+        english_prompt + IMAGE_SUFFIX,
         {"model": IMAGE_MODEL, "width": 768, "height": 768, "nologo": "true"},
         timeout=120,
     )
 
 
-def generate_video(prompt: str) -> bytes:
+def generate_video(english_prompt: str) -> bytes:
     return pollinations_get(
         "video",
-        prompt,
+        english_prompt + VIDEO_SUFFIX,
         {"model": VIDEO_MODEL, "duration": 5, "aspectRatio": "16:9"},
         timeout=600,
     )
@@ -112,13 +139,17 @@ async def send_long(update: Update, text: str):
         await update.message.reply_text(text[i:i + TG_MAX_TEXT])
 
 
+def get_prompt(context: ContextTypes.DEFAULT_TYPE) -> str:
+    return " ".join(context.args).strip()
+
+
 # ---------- Командалар ----------
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     history[update.effective_user.id] = []
     await update.message.reply_text(
         "Сәлем! Мен QAZ AI. 🇰🇿\n"
         "Сұрағыңды жаз, қазақша жауап беремін.\n\n"
-        "🎨 Сурет: /img күннің батуы тау үстінде\n"
+        "🎨 Сурет: /img баланың күліп тұрған фотосы\n"
         "🎬 Видео: /video теңіз үстіндегі күн батысы"
     )
 
@@ -135,10 +166,10 @@ async def chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
     del msgs[:-MAX_HISTORY]
 
     try:
-        answer = await asyncio.to_thread(ask_groq, msgs)
+        answer = await asyncio.to_thread(ask_groq, msgs, CHAT_SYSTEM)
     except Exception as e:
         logging.error("Жауап алу сәтсіз: %s", e)
-        msgs.pop()  # сәтсіз сұрақты тарихтан алып тастаймыз
+        msgs.pop()
         await update.message.reply_text("Қате шықты, кейінірек қайталап көр. 🙏")
         return
 
@@ -147,14 +178,16 @@ async def chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def img_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    prompt = " ".join(context.args).strip()
+    prompt = get_prompt(context)
     if not prompt:
-        await update.message.reply_text("Мысалы: /img күннің батуы тау үстінде")
+        await update.message.reply_text("Мысалы: /img баланың күліп тұрған фотосы")
         return
 
     await update.message.reply_text("Сурет жасалып жатыр, күте тұр... 🎨")
     try:
-        image = await asyncio.to_thread(generate_image, prompt)
+        english = await asyncio.to_thread(translate_prompt, prompt, "image")
+        logging.info("Сурет промпты: %s", english)
+        image = await asyncio.to_thread(generate_image, english)
         await update.message.reply_photo(photo=image, caption=prompt[:TG_MAX_CAPTION])
     except Exception as e:
         logging.error("Сурет қатесі: %s", e)
@@ -162,14 +195,16 @@ async def img_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def video_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    prompt = " ".join(context.args).strip()
+    prompt = get_prompt(context)
     if not prompt:
         await update.message.reply_text("Мысалы: /video теңіз үстіндегі күн батысы")
         return
 
     await update.message.reply_text("Видео жасалып жатыр, 1-3 минут күте тұр... 🎬")
     try:
-        video = await asyncio.to_thread(generate_video, prompt)
+        english = await asyncio.to_thread(translate_prompt, prompt, "video")
+        logging.info("Видео промпты: %s", english)
+        video = await asyncio.to_thread(generate_video, english)
         await update.message.reply_video(
             video=video,
             caption=prompt[:TG_MAX_CAPTION],
@@ -195,8 +230,6 @@ app.add_handler(CommandHandler("start", start))
 app.add_handler(CommandHandler("reset", reset))
 app.add_handler(CommandHandler("img", img_cmd))
 app.add_handler(CommandHandler("video", video_cmd))
-app.add_handler(MessageHandler(
-    filters.ChatType.PRIVATE & filters.TEXT & ~filters.COMMAND, chat
-))
+app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, chat))
 
 app.run_polling(drop_pending_updates=True)
